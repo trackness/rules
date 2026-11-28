@@ -14,10 +14,12 @@ SCRIPT = Path(__file__).resolve().parent / "rule.py"
 
 
 def repo_on(tmp_path, branch):
-    """A new repo with one commit, on the given branch."""
+    """A new repo on the given branch, with one commit, which tracks notes.md."""
     repo = tmp_path / "repo"
     git("init", "-q", "-b", branch, repo)
-    git("-C", repo, "commit", "--allow-empty", "-q", "-m", "feat: start")
+    (repo / "notes.md").write_text("notes\n")
+    git("-C", repo, "add", "notes.md")
+    git("-C", repo, "commit", "-q", "-m", "feat: start")
     return repo
 
 
@@ -159,7 +161,7 @@ def test_main_tells_claude_why_an_edit_in_a_repository_on_main_is_blocked(tmp_pa
     stderr = io.StringIO()
     main(tool_call(repo / "notes.md"), io.StringIO(), stderr)
     assert stderr.getvalue() == (
-        "Blocked: work happens only on a branch, and this file's repository is on main. "
+        "Blocked: work on tracked files happens only on a branch, and this file's repository is on main. "
         "Create a branch with git switch -c <type>/<description>, then make the change there.\n"
     )
 
@@ -172,10 +174,48 @@ def test_main_tells_claude_when_the_repository_is_on_a_detached_head(tmp_path):
     assert "this file's repository is on a detached HEAD." in stderr.getvalue()
 
 
-def test_main_blocks_new_file_in_a_directory_that_does_not_exist_yet(tmp_path):
-    """Write makes the directories a new file needs, so the file's own directory may not exist when the hook runs."""
+def test_main_blocks_edit_of_a_tracked_file_named_in_another_case_in_a_repository_on_main(tmp_path):
+    """On a case-insensitive disk, such as macOS's by default, NOTES.md opens the tracked notes.md."""
     repo = repo_on(tmp_path, "main")
+    assert main(tool_call(repo / "NOTES.md"), io.StringIO(), io.StringIO()) == 2
+
+
+def test_main_blocks_edit_in_a_repository_on_main_whose_index_git_cannot_read(tmp_path):
+    """git cannot say a file is untracked when it cannot read the index, which lists the files it tracks."""
+    repo = repo_on(tmp_path, "main")
+    (repo / ".git" / "index").write_bytes(b"not an index")
+    assert main(tool_call(repo / "scratch.md"), io.StringIO(), io.StringIO()) == 2
+
+
+def test_main_allows_new_file_in_a_directory_that_does_not_exist_yet(tmp_path):
+    """A new file is untracked until git add."""
+    repo = repo_on(tmp_path, "main")
+    assert main(tool_call(repo / "docs" / "guide" / "notes.md"), io.StringIO(), io.StringIO()) == 0
+
+
+def test_main_blocks_restoring_a_tracked_file_whose_directory_was_deleted(tmp_path):
+    """Write makes the directories a file needs, so the file's own directory may not exist when the hook runs, though git still tracks the file."""
+    repo = repo_on(tmp_path, "main")
+    (repo / "docs" / "guide").mkdir(parents=True)
+    (repo / "docs" / "guide" / "notes.md").write_text("guide\n")
+    git("-C", repo, "add", "docs")
+    git("-C", repo, "commit", "-q", "-m", "docs: add guide")
+    shutil.rmtree(repo / "docs")
     assert main(tool_call(repo / "docs" / "guide" / "notes.md"), io.StringIO(), io.StringIO()) == 2
+
+
+def test_main_allows_edit_of_an_untracked_file_in_a_repository_on_main(tmp_path):
+    """An untracked file, such as a scratch file or an audit's findings, is on no branch."""
+    repo = repo_on(tmp_path, "main")
+    (repo / "scratch.md").write_text("draft\n")
+    assert main(tool_call(repo / "scratch.md"), io.StringIO(), io.StringIO()) == 0
+
+
+def test_main_allows_edit_of_an_untracked_file_whose_name_is_a_pattern_a_tracked_file_matches(tmp_path):
+    """git reads a path as a pattern unless told otherwise, and *.md matches the tracked notes.md."""
+    repo = repo_on(tmp_path, "main")
+    (repo / "*.md").write_text("draft\n")
+    assert main(tool_call(repo / "*.md"), io.StringIO(), io.StringIO()) == 0
 
 
 def test_main_allows_edit_of_a_file_git_ignores_in_a_repository_on_main(tmp_path):
@@ -217,6 +257,8 @@ def test_the_script_run_as_a_hook_blocks_an_edit_in_a_repository_on_main(tmp_pat
 def test_the_script_run_as_a_hook_blocks_a_notebook_edit_in_a_repository_on_main(tmp_path):
     """NotebookEdit names its file notebook_path, where Edit and Write say file_path."""
     repo = repo_on(tmp_path, "main")
+    (repo / "analysis.ipynb").write_text("{}\n")
+    git("-C", repo, "add", "analysis.ipynb")
     tool_input = {"notebook_path": str(repo / "analysis.ipynb"), "cell_id": "cell-1", "new_source": "print(1)"}
     notebook_edit = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "NotebookEdit", "tool_input": tool_input})
     result = subprocess.run([SCRIPT], input=notebook_edit, capture_output=True, text=True)

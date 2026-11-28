@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Allow work only on a branch: a PreToolUse hook for the files Claude changes, and git's pre-commit hook for the commits Claude makes."""
+"""Allow work only on a branch: a PreToolUse hook for the tracked files Claude changes, and git's pre-commit hook for the commits Claude makes."""
 import json
 import os
 import subprocess
@@ -76,7 +76,7 @@ def main(stdin, stdout, stderr, env_file=None):
     """Read the Claude Code hook's input from stdin and return Claude Code's exit code.
 
     At SessionStart, register this script as git's pre-commit hook in env_file.
-    A tool call that changes a file in a repository that is not on a work branch gets a reason on stderr and 2, which blocks it;
+    A tool call that changes a tracked file in a repository that is not on a work branch gets a reason on stderr and 2, which blocks it;
     anything else gets 0.
     """
     hook_input = json.load(stdin)
@@ -91,14 +91,16 @@ def main(stdin, stdout, stderr, env_file=None):
     # Write makes the directories a new file needs, so git is asked in the nearest one that exists.
     directory = next(parent for parent in path.parents if parent.is_dir())
     where = off_a_work_branch(directory)
-    # A file git ignores is on no branch; check-ignore exits 0 for one.
-    if not where or git(directory, "check-ignore", "-q", path).returncode == 0:
+    # A file in the git directory, such as .git/config, is on no branch.
+    if not where or git(directory, "rev-parse", "--is-inside-work-tree").stdout.strip() == "false":
         return 0
-    # Nor is a file in the git directory, such as .git/config, where check-ignore fails.
-    if git(directory, "rev-parse", "--is-inside-work-tree").stdout.strip() == "false":
+    # Nor is an untracked file, for which ls-files --error-unmatch exits 1; any other failure says nothing about the file, so the change is blocked.
+    # The path is read literally, not as a pattern such as *.md, and regardless of case, as a case-insensitive disk such as macOS's finds the tracked notes.md at NOTES.md.
+    # shortcut: on a case-sensitive disk, an untracked file named as a tracked one in another case is blocked too; read core.ignorecase if that gets in the way
+    if git(directory, "ls-files", "--error-unmatch", "--", f":(literal,icase){path}").returncode == 1:
         return 0
     print(
-        f"Blocked: work happens only on a branch, and this file's repository is {where}. "
+        f"Blocked: work on tracked files happens only on a branch, and this file's repository is {where}. "
         "Create a branch with git switch -c <type>/<description>, then make the change there.",
         file=stderr,
     )
